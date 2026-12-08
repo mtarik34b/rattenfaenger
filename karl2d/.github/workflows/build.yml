@@ -1,0 +1,132 @@
+name: Build
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: 0 20 * * *
+
+jobs:
+  build:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    steps:
+      - uses: laytan/setup-odin@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          release: nightly
+
+      - name: Install lld (ubuntu)
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo apt-get update && sudo apt-get install -y lld
+
+      - name: Compile box2d libraries (ubuntu)
+        if: matrix.os == 'ubuntu-latest'
+        run: $HOME/odin/vendor/box2d/build_box2d.sh
+
+      - uses: actions/checkout@v4
+
+      - name: test_all_examples
+        run: odin run tools/test_examples
+
+      - name: test_all_examples (web)
+        if: matrix.os == 'ubuntu-latest'
+        run: odin run tools/test_examples -- web
+
+      - name: image tests
+        run: odin test tests/image -define:KARL2D_RENDER_BACKEND=nil -define:KARL2D_AUDIO_BACKEND=nil
+
+      # These open a window, so they only run where one can be created.
+      - name: coordinate_system tests
+        if: matrix.os == 'windows-latest'
+        run: odin test tests/coordinate_system -define:KARL2D_RENDER_BACKEND=nil -define:KARL2D_AUDIO_BACKEND=nil -define:ODIN_TEST_THREADS=1
+
+      - name: memory_leak tests
+        if: matrix.os == 'windows-latest'
+        run: odin test tests/memory_leak -define:KARL2D_RENDER_BACKEND=nil -define:KARL2D_AUDIO_BACKEND=nil -define:ODIN_TEST_THREADS=1
+
+      - name: shader compiler error tests
+        run: odin run tests/shader_compiler -define:KARL2D_RENDER_BACKEND=nil -define:KARL2D_AUDIO_BACKEND=nil -- errors
+
+      - name: raylib_shaders_texture_waves (gl)
+        run: odin check examples/raylib_shaders_texture_waves -no-threaded-checker -vet -strict-style -define:KARL2D_RENDER_BACKEND=gl
+
+      - name: raylib_shaders_texture_waves (gl, debug)
+        run: odin check examples/raylib_shaders_texture_waves -no-threaded-checker -vet -strict-style -debug -define:KARL2D_RENDER_BACKEND=gl
+
+      - name: raylib_shaders_texture_waves (nil)
+        run: odin check examples/raylib_shaders_texture_waves -no-threaded-checker -vet -strict-style -define:KARL2D_RENDER_BACKEND=nil
+
+      - name: raylib_shaders_texture_waves (nil, debug)
+        run: odin check examples/raylib_shaders_texture_waves -no-threaded-checker -vet -strict-style -debug -define:KARL2D_RENDER_BACKEND=nil
+
+      - name: raylib_bunnymark (gl)
+        run: odin check examples/raylib_bunnymark -no-threaded-checker -vet -strict-style -define:KARL2D_RENDER_BACKEND=gl
+
+      - name: raylib_bunnymark (gl, debug)
+        run: odin check examples/raylib_bunnymark -no-threaded-checker -vet -strict-style -debug -define:KARL2D_RENDER_BACKEND=gl
+
+      - name: raylib_bunnymark (nil)
+        run: odin check examples/raylib_bunnymark -no-threaded-checker -vet -strict-style -define:KARL2D_RENDER_BACKEND=nil
+
+      - name: raylib_bunnymark (nil, debug)
+        run: odin check examples/raylib_bunnymark -no-threaded-checker -vet -strict-style -debug -define:KARL2D_RENDER_BACKEND=nil
+
+      - name: raylib_bunnymark (web)
+        if: matrix.os == 'ubuntu-latest'
+        run: odin run build_web -no-threaded-checker -vet -strict-style -- examples/raylib_bunnymark
+
+      - name: raylib_bunnymark (web, debug)
+        if: matrix.os == 'ubuntu-latest'
+        run: odin run build_web -no-threaded-checker -vet -strict-style -- examples/raylib_bunnymark -debug
+
+      - name: verify karl2d.doc.odin
+        run: odin run tools/api_verifier
+
+  android:
+    name: android
+    runs-on: ubuntu-latest
+    steps:
+      - uses: laytan/setup-odin@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          release: nightly
+
+      - name: Install libcurl
+        run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev
+
+      - uses: actions/checkout@v4
+
+      - name: Cache Android SDK
+        id: cache-android-sdk
+        uses: actions/cache@v4
+        with:
+          path: build_android/sdk
+          key: android-sdk-${{ runner.os }}-${{ hashFiles('build_android/setup/setup.odin') }}
+
+      - name: Download Android SDK
+        if: steps.cache-android-sdk.outputs.cache-hit != 'true'
+        run: echo y | odin run build_android/setup
+
+      - name: Compile box2d library (android arm64)
+        run: |
+          BOX2D=$HOME/odin/vendor/box2d
+          VERSION=$(sed -n 's/^VERSION="\(.*\)"/\1/p' $BOX2D/build_box2d.sh)
+          BIN=$(echo $PWD/build_android/sdk/ndk/*/toolchains/llvm/prebuilt/linux-x86_64/bin)
+          cd $(mktemp -d)
+          curl -sL "https://github.com/erincatto/box2d/archive/refs/tags/v$VERSION.tar.gz" | tar -xz
+          cd box2d-$VERSION
+          for s in src/*.c; do
+            $BIN/clang --target=aarch64-linux-android26 -c -O2 -DNDEBUG -ffp-contract=off -std=gnu17 -fPIC -Iinclude -Isrc $s -o $(basename $s .c).o
+          done
+          $BIN/llvm-ar rcs $BOX2D/lib/box2d_other.a *.o
+
+      - name: build_all_examples (android)
+        run: odin run tools/test_examples -- android
